@@ -1,70 +1,84 @@
 import time
 import json
-import secrets
+import ssl
+import urllib.request
 import qrcode
 import numpy as np
 import cv2
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String
+from std_msgs.msg import String, Int32
 
 
 class QRDisplayNode(Node):
     def __init__(self):
         super().__init__('qr_display_node')
 
-        # =====================================================================
-        # FASTAPI QR CONFIGURATION (Easy to adjust when integrating with backend)
-        # =====================================================================
-        # Rotation interval in seconds (Spec: 30-60s)
-        self.declare_parameter('rotation_interval', 30.0)
-        # Template for QR content.
-        # Use "{token}" for raw token, or "http://<FASTAPI_IP>:8000/unlock?token={token}"
-        self.declare_parameter('qr_payload_template', '{token}')
+        self.declare_parameter('server_base_url', 'http://localhost:8000')
+        self.declare_parameter('robot_key', 'dev-robot-key')
+        self.declare_parameter('rotation_interval', 50.0)
 
+        self.server_base_url = self.get_parameter('server_base_url').value.rstrip('/')
+        self.robot_key = self.get_parameter('robot_key').value
         self.rotation_interval = self.get_parameter('rotation_interval').value
-        self.qr_template = self.get_parameter('qr_payload_template').value
-        # =====================================================================
+
+        self.ssl_ctx = ssl.create_default_context()
+        self.ssl_ctx.check_hostname = False
+        self.ssl_ctx.verify_mode = ssl.CERT_NONE
 
         self.robot_state = 'IDLE'
         self.last_rotation_time = 0.0
         self.window_open = False
 
-        # Subscribe to robot state from Mission Manager
         self.state_sub = self.create_subscription(
             String, '/robot_state', self.state_callback, 10
         )
+        self.unlock_sub = self.create_subscription(
+            Int32, '/unlock_compartment', self.unlock_callback, 10
+        )
 
-        # Publisher: sends active QR token data to Web Bridge -> FastAPI
-        self.token_pub = self.create_publisher(String, '/qr_token', 10)
-
-        # UI refresh loop (10 Hz)
         self.ui_timer = self.create_timer(0.1, self.ui_loop)
-        self.get_logger().info('QR Display Node ready (Two-Way Sync enabled).')
+        self.get_logger().info(f'QR Display Node ready. Server: {self.server_base_url}')
 
     def state_callback(self, msg: String):
         self.robot_state = msg.data
 
+    def unlock_callback(self, msg: Int32):
+        # Wait 0.3s to see if both compartments unlocked (1 person w/ 2 orders -> IDLE).
+        # If still in AWAITING_PICKUP after 0.3s (2 people w/ 2 orders), fetch a new QR token!
+        self.get_logger().info(
+            f'Compartment {msg.data} unlocked. Scheduling QR refresh if another order remains...'
+        )
+        self.last_rotation_time = (time.time() - self.rotation_interval) + 0.3
+
+    def fetch_jwt_token_from_server(self) -> str | None:
+        base_url = self.server_base_url.rstrip('/')
+        url = f"{base_url}/api/qr/token"
+        headers = {
+            'X-Robot-Key': self.robot_key,
+            'User-Agent': 'ROS2-QRDisplayNode/1.0'
+        }
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, context=self.ssl_ctx, timeout=5.0) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+                if isinstance(data, dict):
+                    return data.get('token')
+                return str(data).strip('"')
+        except Exception as e:
+            self.get_logger().error(f'Failed to fetch QR token from {url}: {e}')
+            return None
+
     def generate_and_show_qr(self):
-        now = int(time.time())
-        expires_at = now + int(self.rotation_interval)
-        raw_token = secrets.token_hex(4).upper()  # e.g., "A1B2C3D4"
+        token = self.fetch_jwt_token_from_server()
+        if not token:
+            return
 
-        # 1. Publish token metadata to ROS 2 so Web Bridge can sync with FastAPI
-        token_msg = String()
-        token_msg.data = json.dumps({
-            "token": raw_token,
-            "expires_at": expires_at
-        })
-        self.token_pub.publish(token_msg)
+        login_url = f"{self.server_base_url}/login.html?t={token}"
+        self.get_logger().info(f'Rendered new QR URL: {login_url}')
 
-        # 2. Format what the phone camera actually scans inside the QR image
-        qr_content = self.qr_template.format(token=raw_token, exp=expires_at)
-        self.get_logger().info(f'Rotated QR Token: {raw_token} (Valid for {int(self.rotation_interval)}s)')
-
-        # 3. Render QR image using Python qrcode library
-        qr = qrcode.QRCode(version=1, box_size=10, border=4)
-        qr.add_data(qr_content)
+        qr = qrcode.QRCode(version=1, box_size=8, border=4)
+        qr.add_data(login_url)
         qr.make(fit=True)
         pil_img = qr.make_image(fill_color="black", back_color="white").convert('RGB')
 
